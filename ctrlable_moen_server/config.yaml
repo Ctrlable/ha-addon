@@ -1,6 +1,6 @@
 ---
 name: "Ctrlable Shower Server"
-version: "1.0.0"
+version: "1.1.0"
 slug: "ctrlable_moen_server"
 description: "Keeps U by Moen showers controllable when Moen's cloud runs out of daily messages"
 url: "https://github.com/Ctrlable/ha-addon"
@@ -22,8 +22,13 @@ init: false
 
 options:
   local_port: 8478
+  allowed_networks: []
   verbose: false
 
+# allowed_networks: who may connect. Empty = the private networks (10.x,
+# 172.16-31.x, 192.168.x); anything from the internet is hung up on.
 schema:
   local_port: port
+  allowed_networks:
+    - str
   verbose: bool
