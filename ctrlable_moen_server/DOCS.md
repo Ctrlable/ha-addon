@@ -41,6 +41,22 @@ and every command as it is passed on:
 relay client-state-desired private-8263194e from 127.0.0.1 to 1
 ```
 
+## The internet can't use it
+
+Only the site's own network may connect (the private ranges 10.x,
+172.16–31.x and 192.168.x, and this box itself). Anything else is hung up on
+before the TLS handshake and logged once an hour per address:
+
+```
+dropped 66.240.205.34: not on the house network (3 dropped since start)
+```
+
+Those lines mean the site's router forwards port 443 from the internet to
+this box. The server is safe either way, but the port still looks open from
+outside: **remove that port forward** unless something else needs it. To
+allow only the showers' own network, set *allowed_networks*, e.g.
+`10.1.8.0/24`.
+
 ## What changes for the owner
 
 - Ctrlable Pro controls the showers on site with no daily limit, and remote
@@ -57,4 +73,5 @@ relay client-state-desired private-8263194e from 127.0.0.1 to 1
 |---|---|
 | `tls REFUSED from <shower>` | That shower rejected this server's certificate. Remove the DNS record. |
 | No `connect` lines from the showers | DNS record missing, or the showers have not reconnected yet. |
+| `dropped <address>: not on the house network` | Someone outside the site's networks tried to connect (usually the internet through a router port forward). Remove the forward. If it is a shower, add its network to *allowed_networks*. |
 | `relay ... to 0` from 127.0.0.1 | A command went out but no shower is connected. |

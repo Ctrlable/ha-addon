@@ -21,6 +21,12 @@ fi
 LOCAL_PORT="$(bashio::config 'local_port')"
 ARGS=(--tls-port 443 --cert "${CERT}" --key "${KEY}"
       --port "${LOCAL_PORT}" --plain-bind 127.0.0.1)
+# Who may connect: the private networks unless the options name others.
+# Connections from anywhere else (the internet, through a router port
+# forward) are hung up on before the TLS handshake.
+for NET in $(bashio::config 'allowed_networks'); do
+  ARGS+=(--allow "${NET}")
+done
 if bashio::config.true 'verbose'; then
   ARGS+=(--verbose)
 fi

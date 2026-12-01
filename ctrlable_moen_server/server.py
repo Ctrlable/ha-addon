@@ -33,6 +33,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import itertools
 import json
 import os
@@ -44,6 +45,26 @@ import time
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 ACTIVITY_TIMEOUT = 120
 VERBOSE = False
+
+# Only the house may connect. Pinecrest, 2026-11-30: the router forwarded the
+# internet's port 443 to this box, and scanners reached the server. Anything
+# from outside these networks is hung up on at once, before the TLS
+# handshake, so it learns nothing (not even the certificate). Loopback is
+# always allowed. --allow replaces this list.
+DEFAULT_ALLOWED = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                   "169.254.0.0/16", "fc00::/7", "fe80::/10")
+ALLOWED: list = [ipaddress.ip_network(n) for n in DEFAULT_ALLOWED]
+_outside_logged: dict = {}          # ip -> when last logged (one line per IP per hour)
+
+
+def allowed(peer: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(peer.split("%")[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or any(ip in n for n in ALLOWED)
 
 
 def log(msg: str) -> None:
@@ -119,7 +140,7 @@ class Conn:
 class Hub:
     def __init__(self):
         self.channels: dict[str, set[Conn]] = {}
-        self.counts = {"connections": 0, "relayed": 0, "tls_refused": 0}
+        self.counts = {"connections": 0, "relayed": 0, "tls_refused": 0, "outside_dropped": 0}
 
     async def handle(self, conn: Conn, msg: dict) -> None:
         ev = msg.get("event")
@@ -184,6 +205,17 @@ HUB = Hub()
 
 async def serve_conn(r: asyncio.StreamReader, w: asyncio.StreamWriter, tls_ctx: ssl.SSLContext | None) -> None:
     peer = (w.get_extra_info("peername") or ("?",))[0]
+    if not allowed(peer):
+        HUB.counts["outside_dropped"] += 1
+        now = time.monotonic()
+        if now - _outside_logged.get(peer, -1e9) > 3600:
+            _outside_logged[peer] = now
+            if len(_outside_logged) > 1000:
+                _outside_logged.clear()
+            log(f"dropped {peer}: not on the house network "
+                f"({HUB.counts['outside_dropped']} dropped since start)")
+        w.close()
+        return
     if tls_ctx is not None:
         try:
             await asyncio.wait_for(w.start_tls(tls_ctx), 15)
@@ -298,7 +330,13 @@ def main() -> None:
     ap.add_argument("--cert")
     ap.add_argument("--key")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--allow", action="append", default=None,
+                    help="a network allowed to connect, e.g. 10.1.8.0/24 (repeat); default: private networks")
     a = ap.parse_args()
+    global ALLOWED
+    if a.allow:
+        ALLOWED = [ipaddress.ip_network(n.strip(), strict=False) for n in a.allow if n.strip()]
+    log("accepting connections from " + ", ".join(str(n) for n in ALLOWED) + " and this box")
     a.port = a.port if a.port is not None else [80]
     VERBOSE = a.verbose
     asyncio.run(main_async(a))
