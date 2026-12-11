@@ -1,0 +1,63 @@
+name: Ctrlable Siri Bridge
+version: "1.0.2-ctrlable.1"
+slug: appletv_siri_bridge
+description: >-
+  Lets Ctrlable Studio ask Siri on the site's Apple TVs, by voice or typed.
+  Installed and paired from Studio (Voice, Siri on the Apple TVs)
+url: https://github.com/Ctrlable/appletv-siri-voice
+# No `image:` key on purpose. Without it Supervisor BUILDS the add-on locally
+# from this Dockerfile, which needs no registry, no package permissions and no
+# published tags -- the right trade while this is being tested. Add
+# `image: ghcr.io/<owner>/appletv-siri-bridge-{arch}` once CI publishes, and
+# installs become a pull instead of a several-minute build on the user's box.
+arch:
+  - amd64
+  - aarch64
+  - armv7
+init: false
+startup: services
+
+# REQUIRED, not a preference. HomeKit finds and pairs accessories over mDNS on
+# the LAN, which bridge networking does not carry. The accessory is simply never
+# discovered without this.
+host_network: true
+
+# No `map:`. The bridge writes its pairing state to /data/persist (HAP_STORAGE in
+# the Dockerfile) and /data is the add-on's own persistent volume, so nothing
+# needs mapping -- but losing it drops the Home app pairing and every paired
+# Apple TV, so it is worth knowing where it lives before you "start fresh".
+
+options:
+  name: Ctrlable Siri Bridge
+  uuid_seed: appletv-siri-voice.accessory
+  pincode: "031-45-154"
+  bind_interface: ""
+  expose_control_api: false
+
+schema:
+  # Shown in the Home app when pairing.
+  name: str
+  # The accessory UUID is derived from this, and every characteristic instance
+  # id is derived from THAT -- so changing it after pairing invalidates the
+  # Apple TVs' cached view and breaks Siri until they are re-paired. Treat it as
+  # write-once.
+  uuid_seed: str
+  # The default is published in this repo, so anyone who can reach your LAN
+  # knows it. Change it before pairing if that bothers you.
+  pincode: str
+  # Leave EMPTY unless you know you need it. Empty binds every interface, which
+  # is what HAP-NodeJS does by default and is right for a single-homed host. The
+  # interface name is not predictable inside an add-on (eth0 / end0 / enp3s0 /
+  # a bridge), so there is no safe default to ship.
+  bind_interface: str?
+  # The control API is how the Home Assistant integration drives the bridge. It
+  # binds loopback only by default. Turning this on binds all interfaces and
+  # makes /press and /siri/stream an UNAUTHENTICATED "control the TV and talk to
+  # Siri" endpoint for anything on your LAN -- only enable it if Home Assistant
+  # runs on a different machine, and firewall it if you do.
+  expose_control_api: bool
+
+# No `ports:` either. Port mapping is what bridge networking needs; with
+# host_network the bridge binds the host's interfaces directly, so declaring
+# maps here would describe something that does not happen. HAP is on 47129 and
+# the control API on 8477, both straight onto the host.
