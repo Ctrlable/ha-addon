@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 set -e
 
-ADDON_VERSION="21"
+# The HA base image boots under s6-overlay, which stores the container env
+# (SUPERVISOR_TOKEN, HASSIO_TOKEN, …) in /run/s6/container_environment/ and only
+# exports it to services launched via `with-contenv`. Our shebang is plain bash,
+# so without this the Supervisor API token is absent and every self-update /
+# addons-API call silently fails. Load it explicitly so we don't depend on the
+# shebang.
+if [ -d /run/s6/container_environment ]; then
+    for _envf in /run/s6/container_environment/*; do
+        [ -f "$_envf" ] || continue
+        export "$(basename "$_envf")=$(cat "$_envf")"
+    done
+    unset _envf
+fi
+
+ADDON_VERSION="28"
 DATA_DIR="/data"
 CREDS_FILE="$DATA_DIR/ctrlable.conf"
 WG_DIR="/etc/wireguard"
@@ -14,6 +28,48 @@ die()   {
     echo "[ctrlable] ERROR: $1" >&2
     echo "[ctrlable] Add-on stopped. Fix the issue and restart."
     sleep infinity
+}
+
+# ── Decoupled self-update ─────────────────────────────────────────────────────
+# HA forbids an add-on from triggering its own Supervisor update (manager role →
+# 403). So the agent payload (this script + shell_bridge.py) also self-updates by
+# pulling from the PUBLIC repo over HTTPS into $AGENT_DIR and re-exec'ing — no
+# Supervisor, no store, works on demand. The add-on package (Dockerfile / python
+# deps) still updates via Supervisor auto-update; agent *logic* updates this way.
+AGENT_SELF_URL="https://raw.githubusercontent.com/Ctrlable/ha-addon/main/ctrlable"
+AGENT_DIR="$DATA_DIR/agent"
+SHELL_BRIDGE="/opt/ctrlable/shell_bridge.py"
+[ -f "$AGENT_DIR/shell_bridge.py" ] && SHELL_BRIDGE="$AGENT_DIR/shell_bridge.py"
+
+# Bootstrap: if a newer payload was pulled, hand off to it (loop-guarded + syntax
+# checked so a bad pull can't brick the add-on — we fall back to the baked copy).
+if [ -z "${CTRL_AGENT_SELF:-}" ] && [ -f "$AGENT_DIR/run.sh" ] && bash -n "$AGENT_DIR/run.sh" 2>/dev/null; then
+    export CTRL_AGENT_SELF=1
+    info "Handing off to pulled agent payload ($AGENT_DIR/run.sh)"
+    exec bash "$AGENT_DIR/run.sh"
+fi
+
+pull_agent() {
+    mkdir -p "$AGENT_DIR"
+    local tmp="$AGENT_DIR/run.sh.tmp"
+    if ! curl -fsSL --max-time 30 "$AGENT_SELF_URL/run.sh" -o "$tmp"; then
+        warn "agent pull: download failed"; rm -f "$tmp"; return 1
+    fi
+    if ! bash -n "$tmp" 2>/dev/null; then
+        warn "agent pull: fetched run.sh failed syntax check — ignoring"; rm -f "$tmp"; return 1
+    fi
+    local newver
+    newver=$(grep -m1 '^ADDON_VERSION=' "$tmp" | cut -d'"' -f2)
+    if [ "$newver" = "$ADDON_VERSION" ]; then rm -f "$tmp"; return 0; fi   # already current
+    curl -fsSL --max-time 30 "$AGENT_SELF_URL/shell_bridge.py" -o "$AGENT_DIR/shell_bridge.py.tmp" 2>/dev/null \
+        && mv "$AGENT_DIR/shell_bridge.py.tmp" "$AGENT_DIR/shell_bridge.py" \
+        || rm -f "$AGENT_DIR/shell_bridge.py.tmp"
+    mv "$tmp" "$AGENT_DIR/run.sh"
+    printf 'pull_agent: %s -> %s @%s' "$ADDON_VERSION" "$newver" "$(date -u +%H:%MZ 2>/dev/null)" \
+        > /tmp/ctrlable_cmd_result 2>/dev/null || true
+    info "Pulled agent payload v$newver (was v$ADDON_VERSION) — re-executing"
+    export CTRL_AGENT_SELF=1
+    exec bash "$AGENT_DIR/run.sh"
 }
 
 # ── JSON helper ───────────────────────────────────────────────────────────────
@@ -138,21 +194,32 @@ EOF
             return 0
         fi
 
-        # Fallback: bitwise hex expression (older nft without dnat prefix support)
-        local lan_net a b c lan_hex
+        # Fallback: bitwise hex expression (older nft without dnat prefix support).
+        # Prefix-correct: derive the hostmask from the subnet's prefix length
+        # instead of hardcoding /24 (0x000000ff). A /23 then maps its full host
+        # range — the upper half (e.g. 10.0.1.x) no longer collapses onto the
+        # lower half. new_daddr = (daddr & hostmask) | lan_network.
+        local lan_net prefix a b c d hostbits hostmask lan_int hostmask_hex lan_hex
         lan_net=$(printf '%s' "$lan" | cut -d/ -f1)
+        prefix=$(printf '%s' "$lan" | cut -d/ -f2)
+        case "$prefix" in ''|*[!0-9]*) prefix=24 ;; esac
         a=$(printf '%s' "$lan_net" | cut -d. -f1)
         b=$(printf '%s' "$lan_net" | cut -d. -f2)
         c=$(printf '%s' "$lan_net" | cut -d. -f3)
-        lan_hex=$(printf "0x%02x%02x%02x00" "$a" "$b" "$c")
+        d=$(printf '%s' "$lan_net" | cut -d. -f4)
+        hostbits=$((32 - prefix))
+        if [ "$hostbits" -ge 32 ]; then hostmask=4294967295; else hostmask=$(( (1 << hostbits) - 1 )); fi
+        lan_int=$(( (a * 16777216) + (b * 65536) + (c * 256) + d ))
+        hostmask_hex=$(printf '0x%08x' "$hostmask")
+        lan_hex=$(printf '0x%08x' "$lan_int")
         if nft -f - 2>/dev/null << EOF
 add table ip ctrlnat
 add chain ip ctrlnat prerouting { type nat hook prerouting priority dstnat; }
 flush chain ip ctrlnat prerouting
-add rule ip ctrlnat prerouting iifname $iface ip daddr $proxy dnat ip to ip daddr and 0x000000ff or $lan_hex
+add rule ip ctrlnat prerouting iifname $iface ip daddr $proxy dnat ip to ip daddr and $hostmask_hex or $lan_hex
 EOF
         then
-            info "Proxy NETMAP: $proxy → $lan (nft bitwise)"
+            info "Proxy NETMAP: $proxy → $lan (nft bitwise /$prefix)"
             return 0
         fi
         warn "nft NETMAP failed (tried prefix and bitwise) — check nft version on this device"
@@ -236,8 +303,23 @@ supervisor_self_update() {
         -X POST "http://supervisor/addons/self/update" \
         -H "Authorization: Bearer $token" \
         -H "Content-Type: application/json" 2>/dev/null) || code="ERR"
+    # Record the outcome so the next heartbeat reports it to the portal (support
+    # can see whether an update actually landed — reload 403 was our blind spot).
+    local verdict
+    case "$code" in
+        200)     verdict="updating" ;;
+        400|404) verdict="up-to-date" ;;   # Supervisor: already on the latest
+        *)       verdict="error" ;;
+    esac
+    printf 'self_update: store_reload=%s addon_update=%s (%s) @%s' \
+        "${reload_code:-?}" "$code" "$verdict" "$(date -u +%H:%MZ 2>/dev/null)" \
+        > /tmp/ctrlable_cmd_result 2>/dev/null || true
     if [ "$code" = "200" ]; then
         info "Self-update triggered via Supervisor API — addon will restart"
+        return 0
+    fi
+    if [ "$code" = "400" ] || [ "$code" = "404" ]; then
+        info "Already up to date (HTTP $code)"
         return 0
     fi
     warn "Supervisor self-update failed: HTTP $code"
@@ -248,8 +330,35 @@ supervisor_self_update() {
 # Reads ARP table, probes each live host for open ports, POSTs results to server.
 SCAN_PORTS_CSV="22,23,80,443,554,1883,3000,4200,5000,7080,8080,8123,8443,8888,9090,9443"
 
+# Actively populate the ARP cache across the whole LAN so the scan covers the
+# entire subnet (incl. the upper half of a /23) instead of only hosts already in
+# the passive cache. Bounded concurrency; skipped for subnets larger than /22.
+_sweep_arp() {
+    local cidr="$1" net prefix a b c d base hostbits size i count ip_int o1 o2 o3 o4
+    [ -z "$cidr" ] && return 0
+    net=${cidr%/*}; prefix=${cidr#*/}
+    case "$prefix" in ''|*[!0-9]*) prefix=24 ;; esac
+    [ "$prefix" -lt 22 ] && return 0   # > ~1022 hosts: too large to sweep each beat
+    a=${net%%.*}; net=${net#*.}; b=${net%%.*}; net=${net#*.}; c=${net%%.*}; d=${net#*.}
+    base=$(( a*16777216 + b*65536 + c*256 + d ))
+    hostbits=$((32 - prefix)); size=$(( 1 << hostbits ))
+    i=1; count=0
+    while [ "$i" -lt $((size - 1)) ]; do          # skip network (.0) and broadcast
+        ip_int=$((base + i))
+        o1=$(( (ip_int>>24)&255 )); o2=$(( (ip_int>>16)&255 )); o3=$(( (ip_int>>8)&255 )); o4=$(( ip_int&255 ))
+        ping -c1 -W1 "$o1.$o2.$o3.$o4" >/dev/null 2>&1 &
+        count=$((count + 1))
+        [ $((count % 128)) -eq 0 ] && wait        # bound concurrency to ~128 in flight
+        i=$((i + 1))
+    done
+    wait
+}
+
 scan_lan() {
     [ -z "${DEVICE_TOKEN:-}" ] || [ -z "${DEVICE_ID:-}" ] && return 0
+
+    # Sweep the LAN first so quiet hosts across the whole subnet are in ARP.
+    _sweep_arp "${LAN_SUBNET:-}"
 
     # Build JSON array of discovered devices from ARP table
     local devices_json=""
@@ -338,11 +447,34 @@ install_ctrlable_store() {
     fi
 }
 
+# Live NAT/tunnel diagnostics for the portal (support can see the data path
+# without a shell). Bounded in size.
+collect_diag() {
+    {
+        echo "# nft ip ctrlnat"; nft list table ip ctrlnat 2>/dev/null || echo "(no ctrlnat table)"
+        echo; echo "# ip route"; ip route 2>/dev/null
+        echo; echo "# wg ${WG_IFACE:-}"; wg show "${WG_IFACE:-}" 2>/dev/null
+    } 2>/dev/null | head -c 6000
+}
+
+# Authoritative installed package version, from Supervisor (no hardcoded string
+# to drift). Empty if the token/API isn't available.
+get_addon_version() {
+    local tok="${SUPERVISOR_TOKEN:-${HASSIO_TOKEN:-}}"
+    [ -z "$tok" ] && { echo ""; return; }
+    curl -sS --max-time 10 -H "Authorization: Bearer $tok" http://supervisor/addons/self/info 2>/dev/null \
+      | python3 -c 'import sys,json
+try: print(json.load(sys.stdin).get("data",{}).get("version","") or "")
+except Exception: print("")' 2>/dev/null || echo ""
+}
+
 run_heartbeat() {
     info "Starting heartbeat loop (every 60s, LAN scan every 5 min)"
     install_ctrlable_store || true
     local lan_registered="${1:-0}"
     local hb_count=0
+    local addon_pkg_version
+    addon_pkg_version=$(get_addon_version)
     while true; do
         RX=0; TX=0
         DUMP=$(wg show "$WG_IFACE" dump 2>/dev/null | tail -1) || true
@@ -354,21 +486,60 @@ run_heartbeat() {
         LAN_JSON=$(detect_all_lan_subnets_json)
 
         HB_TMPF="/tmp/ctrlable_hb"
+        # Build the payload with python3 so diagnostics (multi-line nft/route/wg)
+        # are JSON-escaped safely. nat_diag only on the scan beat (~5 min) to keep
+        # most heartbeats small; version + last command result go every beat.
+        HB_CMDRES=$(cat /tmp/ctrlable_cmd_result 2>/dev/null || true)
+        # Recover the package version if it was unreadable at startup (e.g. the
+        # Supervisor API wasn't ready yet). Cheap and sticks once it succeeds.
+        [ -z "${addon_pkg_version:-}" ] && addon_pkg_version=$(get_addon_version)
+        HB_DIAG=""
+        [ $(( hb_count % 5 )) -eq 0 ] && HB_DIAG=$(collect_diag)
+        HB_PAYLOAD=$(RX="${RX:-0}" TX="${TX:-0}" AV="$ADDON_VERSION" PKG="${addon_pkg_version:-}" \
+                     LANJSON="$LAN_JSON" DIAG="$HB_DIAG" CMDRES="$HB_CMDRES" python3 -c '
+import os, json
+try: lc = json.loads(os.environ.get("LANJSON") or "[]")
+except Exception: lc = []
+d = {"rx_bytes": int(os.environ.get("RX") or 0),
+     "tx_bytes": int(os.environ.get("TX") or 0),
+     "agent_version": os.environ.get("AV") or None,
+     "lan_candidates": lc}
+for k, e in (("addon_version","PKG"), ("nat_diag","DIAG"), ("command_result","CMDRES")):
+    v = os.environ.get(e)
+    if v: d[k] = v
+print(json.dumps(d))' 2>/dev/null) \
+            || HB_PAYLOAD="{\"rx_bytes\":${RX:-0},\"tx_bytes\":${TX:-0},\"agent_version\":\"${ADDON_VERSION}\",\"lan_candidates\":${LAN_JSON}}"
         HB_CODE=$(curl -skS --max-time 10 \
             -w "%{http_code}" -o "$HB_TMPF" \
             -X POST "$API_BASE/devices/$DEVICE_ID/heartbeat" \
             -H "Content-Type: application/json" \
             -H "X-Device-Token: $DEVICE_TOKEN" \
-            -d "{\"rx_bytes\":${RX:-0},\"tx_bytes\":${TX:-0},\"agent_version\":\"${ADDON_VERSION}\",\"lan_candidates\":${LAN_JSON}}" \
+            -d "$HB_PAYLOAD" \
             2>"$HB_TMPF.err") || HB_CODE="ERR"
         if [ "$HB_CODE" = "200" ]; then
             HB_BODY=$(cat "$HB_TMPF" 2>/dev/null | tr -d ' \t') || HB_BODY=""
 
             # Handle server-side commands
             HB_CMD=$(printf '%s' "$HB_BODY" | grep -o '"command":"[^"]*"' | cut -d'"' -f4) || HB_CMD=""
-            if [ "$HB_CMD" = "self_update" ]; then
+            if [ "$HB_CMD" = "self_update" ] && [ $(( hb_count % 5 )) -eq 0 ]; then
                 info "Server requested self-update"
-                supervisor_self_update || true
+                # Decoupled pull first (agent logic, works on demand). If the pull
+                # can't reach the repo, fall back to the Supervisor path (also the
+                # route for a package/dep update, when auto-update hasn't run yet).
+                pull_agent || supervisor_self_update || true
+            fi
+
+            # Remote shell: the portal set a pending session. Dial back (outbound)
+            # and bridge a PTY. The auth token is embedded in ws_url. De-dup so we
+            # only launch one bridge per session.
+            HB_SHELL=$(printf '%s' "$HB_BODY" | grep -o '"ws_url":"[^"]*"' | cut -d'"' -f4) || HB_SHELL=""
+            if [ -n "$HB_SHELL" ]; then
+                if [ "$HB_SHELL" != "${CTRL_SHELL_LAST:-}" ] || ! kill -0 "${CTRL_SHELL_PID:-0}" 2>/dev/null; then
+                    info "Opening remote shell session"
+                    CTRL_SHELL_WS="$HB_SHELL" python3 "$SHELL_BRIDGE" &
+                    CTRL_SHELL_PID=$!
+                    CTRL_SHELL_LAST="$HB_SHELL"
+                fi
             fi
 
             # Update scan ports if server sent a new list
