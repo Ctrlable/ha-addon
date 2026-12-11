@@ -6,6 +6,7 @@ on:
     paths:
       - "ctrlable/**"
       - "ctrlable_dali_proxy/**"
+      - "appletv_siri_bridge/**"
       - ".github/workflows/build.yaml"
   pull_request:
     branches: [main]
@@ -21,7 +22,7 @@ jobs:
         # Both dimensions belong in the matrix proper: an `include` entry that
         # names only `arch` attaches its platform/build_from to every addon,
         # instead of quietly collapsing to one arch.
-        addon: [ctrlable, ctrlable_dali_proxy]
+        addon: [ctrlable, ctrlable_dali_proxy, appletv_siri_bridge]
         arch: [aarch64, amd64]
         include:
           - arch: aarch64
