@@ -8,8 +8,10 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
+from .deps import dependents, install_plan
 from .installer import install_zip, installed_version, uninstall
 from .store_client import async_build_client
+from .versions import ahead, update_available
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,7 +47,8 @@ async def ws_catalog(hass, connection, msg):
         inst = installed_version(cc, p["product"])
         p["installed_version"] = inst
         p["installed"] = bool(inst)
-        p["update_available"] = bool(inst) and inst != p["version"]
+        p["update_available"] = update_available(inst, p["version"])
+        p["installed_ahead"] = ahead(inst, p["version"])
     connection.send_result(msg["id"], {
         "configured": True, "provisioned": bool(res.get("provisioned")), "products": products,
     })
@@ -61,16 +64,23 @@ async def ws_install(hass, connection, msg):
     try:
         client = await _client(hass)
         catalog = await client.get_catalog()
-        entry = next((p for p in catalog.get("products", []) if p["product"] == product), None)
-        if entry is None:
-            raise ValueError("product not in entitled catalog")
-        blob = await client.download(product, entry["version"], entry.get("sha256"))
-        version = await hass.async_add_executor_job(install_zip, cc, product, blob)
+        products = catalog.get("products", [])
+        installed = {p["product"] for p in products if installed_version(cc, p["product"])}
+        # Whatever it requires goes in first (e.g. Ctrlable Zigbee before its add-on).
+        plan = install_plan(product, products, installed)
+        by_name = {p["product"]: p for p in products}
+        done = []
+        for name in plan:
+            entry = by_name[name]
+            blob = await client.download(name, entry["version"], entry.get("sha256"))
+            done.append({"product": name, "version": await hass.async_add_executor_job(install_zip, cc, name, blob)})
     except Exception as err:  # noqa: BLE001
         _LOGGER.exception("Ctrlable Store install failed")
         connection.send_error(msg["id"], "install_failed", str(err))
         return
-    connection.send_result(msg["id"], {"product": product, "version": version, "restart_required": True})
+    connection.send_result(msg["id"], {
+        "product": product, "version": done[-1]["version"], "installed": done, "restart_required": True,
+    })
 
 
 @websocket_api.websocket_command(
@@ -79,6 +89,10 @@ async def ws_install(hass, connection, msg):
 @websocket_api.async_response
 async def ws_uninstall(hass, connection, msg):
     cc = hass.data[DOMAIN]["cc_dir"]
+    needed_by = await hass.async_add_executor_job(dependents, cc, msg["product"])
+    if needed_by:
+        connection.send_error(msg["id"], "required", f"{msg['product']} is needed by {', '.join(needed_by)}: remove that first")
+        return
     try:
         await hass.async_add_executor_job(uninstall, cc, msg["product"])
     except Exception as err:  # noqa: BLE001

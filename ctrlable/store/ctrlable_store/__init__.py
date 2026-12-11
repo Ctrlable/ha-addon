@@ -23,7 +23,8 @@ from homeassistant.loader import async_get_integration
 from homeassistant.helpers.event import async_track_time_interval
 
 from . import websocket_api
-from .installer import install_zip, uninstall
+from .deps import dependents, install_plan
+from .installer import install_zip, installed_version, uninstall
 from .store_client import async_build_client
 from .const import (
     DOMAIN,
@@ -124,18 +125,30 @@ async def _poll_jobs(hass: HomeAssistant) -> None:
         jid, product = job["id"], job["product"]
         action = job.get("action", "install")
         try:
+            note = ""
             if action == "remove":
+                needed_by = await hass.async_add_executor_job(dependents, cc, product)
+                if needed_by:
+                    raise RuntimeError(f"needed by {', '.join(needed_by)}")
                 await hass.async_add_executor_job(uninstall, cc, product)
             else:
                 cat = await client.get_catalog()
-                entry = next((p for p in cat.get("products", []) if p["product"] == product), None)
-                if entry is None:
-                    raise RuntimeError("product not in catalog")
+                products = cat.get("products", [])
+                installed = {p["product"] for p in products if installed_version(cc, p["product"])}
+                plan = install_plan(product, products, installed)
+                by_name = {p["product"]: p for p in products}
+                for name in plan[:-1]:  # what it requires, at the Store's latest
+                    dep = by_name[name]
+                    blob = await client.download(name, dep["version"], dep.get("sha256"))
+                    await hass.async_add_executor_job(install_zip, cc, name, blob)
+                if plan[:-1]:
+                    note = f" (+ {', '.join(plan[:-1])})"
+                entry = by_name[product]
                 ver = job.get("target_version") or entry["version"]
                 sha = entry.get("sha256") if ver == entry["version"] else None
                 blob = await client.download(product, ver, sha)
                 await hass.async_add_executor_job(install_zip, cc, product, blob)
-            await client.report_job(jid, "applied", f"{action} {product} ok")
+            await client.report_job(jid, "applied", f"{action} {product} ok{note}")
             restart_needed = True
             _LOGGER.info("Ctrlable Store: remote %s %s applied", action, product)
         except Exception as err:  # noqa: BLE001

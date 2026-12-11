@@ -109,7 +109,8 @@ class CtrlableStorePanel extends HTMLElement {
 
   _card(p, idx) {
     const inst = !p.installed ? `<span class="badge">not installed</span>`
-      : p.update_available ? `<span class="badge">update</span>` : `<span class="badge ok">installed</span>`;
+      : p.update_available ? `<span class="badge">update</span>`
+      : p.installed_ahead ? `<span class="badge ok">newer than Store</span>` : `<span class="badge ok">installed</span>`;
     const status = inst + (p.licensed ? "" : `<span class="badge lic">unlicensed</span>`);
     const brk = p.breaking ? `<span class="badge brk">breaking</span>` : "";
     const cur = p.installed ? ` · installed ${p.installed_version}` : "";
@@ -123,10 +124,16 @@ class CtrlableStorePanel extends HTMLElement {
 
   _renderDetail(p) {
     const view = this.shadowRoot.getElementById("view");
-    const action = !p.installed ? "Install" : (p.update_available ? `Update to ${p.version}` : "Up to date");
+    const action = !p.installed ? "Install" : (p.update_available ? `Update to ${p.version}` : p.installed_ahead ? `Newer than Store (${p.version})` : "Up to date");
     const dis = (p.installed && !p.update_available) ? "disabled" : "";
     const brk = p.breaking ? `<span class="badge brk">breaking</span>` : "";
     const mb = (p.size_bytes / 1048576).toFixed(1);
+    // Store products it needs (mqtt etc. are Ctrlable Pro's own, not listed).
+    const byName = Object.fromEntries((this._res.products || []).map(x => [x.product, x]));
+    const reqs = (p.requires || []).filter(n => byName[n]);
+    const missing = reqs.filter(n => !byName[n].installed);
+    const needs = reqs.map(n => `${byName[n].name || n}${byName[n].installed ? "" : " (not installed)"}`).join(", ");
+    const host = p.addon_for && byName[p.addon_for] ? (byName[p.addon_for].name || p.addon_for) : "";
     view.innerHTML = `
       <span class="back" id="back">‹ Back</span>
       <div class="detail">
@@ -138,6 +145,8 @@ class CtrlableStorePanel extends HTMLElement {
           <div class="k">Licensed</div><div class="v">${p.licensed ? "Yes" : "No — contact Ctrlable to license this product"}</div>
           <div class="k">Latest version</div><div class="v">${p.version}</div>
           <div class="k">Installed</div><div class="v">${p.installed ? p.installed_version : "—"}</div>
+          ${host ? `<div class="k">Add-on for</div><div class="v">${host}</div>` : ""}
+          ${reqs.length ? `<div class="k">Requires</div><div class="v">${needs}</div>` : ""}
           <div class="k">Channel</div><div class="v">${p.channel || "stable"}</div>
           <div class="k">Download size</div><div class="v">${mb} MB</div>
           <div class="k">Breaking</div><div class="v">${p.breaking ? "Yes — re-licensing/migration may be required" : "No"}</div>
@@ -146,6 +155,7 @@ class CtrlableStorePanel extends HTMLElement {
         ${p.changelog ? `<div class="k">Changelog</div><div class="cl">${p.changelog}</div>` : ""}
         <div style="margin-top:22px"><button id="act" ${dis}>${action}</button>
         ${p.installed ? `<button id="rm" class="sec" style="margin-left:10px;color:#ff9cb0">Remove</button>` : ""}
+        ${!p.installed && missing.length ? `<div class="sub" style="margin-top:10px">Installing also installs ${missing.map(n => byName[n].name || n).join(", ")}, which it needs.</div>` : ""}
         ${!p.licensed ? `<div class="sub" style="margin-top:10px">⚠ Not licensed on this instance — it will install, but the component requires a license (applied in its own panel) to run.</div>` : ""}</div>
       </div>`;
     this.shadowRoot.getElementById("back").addEventListener("click", () => this._renderList());
@@ -170,7 +180,9 @@ class CtrlableStorePanel extends HTMLElement {
     try {
       const r = await this._ws({ type: "ctrlable_store/install", product: p.product });
       btn.textContent = `Installed ${r.version}`;
-      if (r.restart_required) this._showRestart(`${p.product} ${r.version} installed — restart to apply.`);
+      const extra = (r.installed || []).filter(x => x.product !== p.product).map(x => `${x.product} ${x.version}`);
+      const also = extra.length ? ` (also installed ${extra.join(", ")})` : "";
+      if (r.restart_required) this._showRestart(`${p.name || p.product} ${r.version} installed${also} — restart to apply.`);
     } catch (e) {
       btn.disabled = false; btn.textContent = "Retry";
       this._showRestart(`Install failed: ${e.message || e}`, false);
