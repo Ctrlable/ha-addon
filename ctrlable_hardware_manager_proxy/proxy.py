@@ -19,9 +19,12 @@ Two things this has to get right:
 """
 
 import http.server
+import json
 import os
 import socketserver
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,6 +32,15 @@ import urllib.request
 MANAGER_URL = os.environ.get("MANAGER_URL", "").rstrip("/")
 SERVICE_KEY = os.environ.get("SERVICE_KEY", "").strip()
 PORT = int(os.environ.get("INGRESS_PORT", "8099"))
+SUPERVISOR_URL = os.environ.get("SUPERVISOR_URL", "http://supervisor").rstrip("/")
+SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+ANNOUNCE_EVERY = int(os.environ.get("ANNOUNCE_EVERY", "600"))
+
+# Manager paths that answer only the add-on itself, never a browser. The panel
+# reaches the manager through this same proxy WITH the service key, so without
+# this list anyone who can open the Hardware panel could read what these hand
+# out (/announce-connection carries the announcement service's token).
+ADDON_ONLY = ("/announce-connection",)
 
 # Headers that describe THIS hop and must not be replayed upstream.
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -87,6 +99,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path
         if prefix and path.startswith(prefix):
             path = path[len(prefix):] or "/"
+        if path.split("?", 1)[0].rstrip("/") in ADDON_ONLY:
+            self._respond(404, {"Content-Type": "text/plain; charset=utf-8"}, b"Not found", prefix)
+            return
 
         body = None
         try:
@@ -166,6 +181,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._relay("HEAD")
 
 
+_announced = {"config": None}
+
+
+def announce_once():
+    """Tell Ctrlable Pro where the announcement service is. True when a
+    discovery was sent.
+
+    Asks the manager (GET /announce-connection, service key only) and posts the
+    answer to the Supervisor as a discovery for ctrlable_announce; Ctrlable
+    Announcements' async_step_hassio offers itself from it, or follows a
+    manager whose address moved. Sent again only when the answer changes."""
+    if not (MANAGER_URL and SERVICE_KEY and SUPERVISOR_TOKEN):
+        return False
+    req = urllib.request.Request(MANAGER_URL + "/announce-connection")
+    req.add_header("X-Ctrlable-Key", SERVICE_KEY)
+    with urllib.request.urlopen(req, timeout=15) as r:
+        found = json.loads(r.read().decode() or "{}")
+    if not found.get("configured") or not found.get("url") or not found.get("token"):
+        return False
+    config = {k: found.get(k, "") for k in ("url", "token", "id", "name")}
+    if config == _announced["config"]:
+        return False
+    req = urllib.request.Request(SUPERVISOR_URL + "/discovery", method="POST",
+                                 data=json.dumps({"service": "ctrlable_announce", "config": config}).encode())
+    req.add_header("Authorization", "Bearer " + SUPERVISOR_TOKEN)
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        r.read()
+    _announced["config"] = config
+    sys.stderr.write("announced Ctrlable Announcements at %s to Ctrlable Pro\n" % config["url"])
+    return True
+
+
+def _announce_loop():
+    """Now, then every ANNOUNCE_EVERY seconds: a manager that starts later, gets
+    its announcement service later, or moves, is still found."""
+    while True:
+        try:
+            announce_once()
+        except urllib.error.HTTPError as exc:
+            # 404: a manager older than /announce-connection. Nothing to say.
+            if exc.code != 404:
+                sys.stderr.write("announcement discovery: HTTP %d\n" % exc.code)
+        except Exception as exc:                                   # noqa: BLE001
+            sys.stderr.write("announcement discovery: %s\n" % exc)
+        time.sleep(ANNOUNCE_EVERY)
+
+
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -174,4 +237,5 @@ class Server(socketserver.ThreadingTCPServer):
 if __name__ == "__main__":
     sys.stderr.write("ctrlable-hardware-manager proxy on :%d -> %s (service key: %s)\n"
                      % (PORT, MANAGER_URL, "set" if SERVICE_KEY else "NOT set"))
+    threading.Thread(target=_announce_loop, daemon=True).start()
     Server(("0.0.0.0", PORT), Handler).serve_forever()

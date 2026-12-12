@@ -35,3 +35,16 @@ First release.
 
 - Releases now sync into `Ctrlable/ha-addon` automatically, so the copy users
   install cannot drift from the one the store gets.
+
+# 0.1.3
+
+- **Ctrlable Announcements sets itself up.** The add-on asks the Hardware
+  Manager for its announcement service's address and token (with the service
+  key) and hands them to Ctrlable Pro as a discovery. Ctrlable Announcements
+  (formerly Ctrlable Snapcast TTS) then offers itself under Settings, or
+  follows the manager if its address changed. Checked at start and every 10
+  minutes; sent again only when something changed. Needs Hardware Manager with
+  `/announce-connection` (older managers are simply skipped).
+- The panel cannot fetch `/announce-connection` through this proxy: it carries
+  the announcement token, and everything else here is forwarded with the
+  service key.
